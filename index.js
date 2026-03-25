@@ -1,25 +1,27 @@
 const fs = require("fs").promises;
 const axios = require("axios");
-require('dotenv').config();
+require("dotenv").config();
 const csvtojson = require("csvtojson");
 const xlsx = require("xlsx");
 const { google } = require("googleapis");
 const cron = require("node-cron");
 const OpenAI = require("openai");
-const Fuse = require('fuse.js');
+const Fuse = require("fuse.js");
 const { LIST_GGSHEET } = require("./constants");
 const { extension } = require("./extension");
 const { sendTelegramMessage } = require("./telegram_bot");
 const path = require("path");
-const dayjs = require('dayjs');
-const { Client } = require('minio');
+const dayjs = require("dayjs");
+const { Client } = require("minio");
 const { time } = require("console");
 const mammoth = require("mammoth");
 
 class UpdateRoomSari {
   constructor() {
     this.apiKey = process.env.OPENAI_API_KEY;
-    this.OpenAI = new OpenAI({ apiKey: this.apiKey });
+    this.OpenAI = this.apiKey ? new OpenAI({ apiKey: this.apiKey }) : null;
+    this.googleServiceAccountPath = path.join(__dirname, "ggsheets.json");
+    this.googleServiceAccountMissingLogged = false;
     this.AUTH_USERNAME = "bot2nguon";
     this.AUTH_PASSWORD = "1234567";
     this.PAGE = 0;
@@ -33,18 +35,18 @@ class UpdateRoomSari {
     this.URL_API_UPDATE_ROOM = "https://api-legacy.sari.vn/v1/rooms/";
     this.URL_API_LOCK_ROOM =
       "https://api-legacy.sari.vn/v1/rooms/lockRoomToDate?";
-    this.LIST_GGSHEET = LIST_GGSHEET;
-    this.START_ID = 62;
+    this.LIST_GGSHEET = LIST_GGSHEET.filter((item) => item.id === 39.1);
+    this.START_ID = 39.1;
     this.API_KEY_GGSHEET = "4f74e1628d70cc3b23f7ad9d1d0a50802d01d1ea";
-    this.BUCKETNAME = 'sari';
+    this.BUCKETNAME = "sari";
     // Conflict resolution: prefer higher features (e.g., 2N > 1N)
     this.priorityGroups = [
       ["3N", "2N", "1N"],
-      ["2WC", "1WC"]
+      ["2WC", "1WC"],
     ];
 
     this.minioClient = new Client({
-      endPoint: 's3.sari.vn',
+      endPoint: "s3.sari.vn",
       port: 443,
       useSSL: true,
       accessKey: process.env.MINIO_ACCESS_KEY,
@@ -53,19 +55,19 @@ class UpdateRoomSari {
   }
 
   /**
-   * Trích folder ID từ link Google Drnive
+   * Trích folder ID từ link Google Drive
    */
   extractFolderId(driveLink) {
     if (!driveLink) return null;
-    if (!driveLink.includes('https://drive.google.com/drive')) return null;
+    if (!driveLink.includes("https://drive.google.com/drive")) return null;
     const match = driveLink.match(/\/folders\/([a-zA-Z0-9_-]+)/);
     return match ? match[1] : null;
   }
   /**
-   * 
-   * @param {*} objectPath 
-   * @param {*} bucketName 
-   * @returns 
+   *
+   * @param {*} objectPath
+   * @param {*} bucketName
+   * @returns
    */
   async checkUploadFile(objectPath, bucketName) {
     const exists = await this.minioClient.bucketExists(bucketName);
@@ -73,20 +75,23 @@ class UpdateRoomSari {
       await this.minioClient.makeBucket(bucketName);
       console.log(`✅ Created bucket: ${bucketName}`);
     }
-    const objectsStream = this.minioClient.listObjects(bucketName, objectPath, true);
+    const objectsStream = this.minioClient.listObjects(
+      bucketName,
+      objectPath,
+      true,
+    );
     let found = [];
     await new Promise((resolve, reject) => {
-      objectsStream.on('data', obj => {
+      objectsStream.on("data", (obj) => {
         found.push(obj);
-        return
+        return;
       });
-      objectsStream.on('error', reject);
-      objectsStream.on('end', () => resolve(false));
+      objectsStream.on("error", reject);
+      objectsStream.on("end", () => resolve(false));
     });
 
     return found.length > this.minFileUpload;
   }
-
 
   /**
    * Upload stream lên MinIO nếu chưa tồn tại
@@ -95,7 +100,6 @@ class UpdateRoomSari {
    * @param {string} bucketName - Tên bucket
    */
   async uploadToMinIO(stream, objectName, bucketName) {
-
     // Thư mục rỗng → upload file
     await this.minioClient.putObject(bucketName, objectName, stream);
     console.log(`✅ Uploaded "${objectName}" to bucket "${bucketName}"`);
@@ -103,14 +107,14 @@ class UpdateRoomSari {
   }
 
   /**
- * Lấy danh sách ảnh trong folder Google Drive
- */
+   * Lấy danh sách ảnh trong folder Google Drive
+   */
   async listDriveImagesInFolder(auth, folderId) {
-    const drive = google.drive({ version: 'v3', auth });
+    const drive = google.drive({ version: "v3", auth });
 
     const res = await drive.files.list({
       q: `'${folderId}' in parents and mimeType contains 'image/' and trashed = false`,
-      fields: 'files(id, name, mimeType)',
+      fields: "files(id, name, mimeType)",
       pageSize: 1000,
     });
 
@@ -118,9 +122,23 @@ class UpdateRoomSari {
   }
 
   async sleep(ms) {
-    return new Promise(resolve => setTimeout(resolve, ms));
+    return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
+  async ensureGoogleServiceAccount(context = "Google API") {
+    try {
+      await fs.access(this.googleServiceAccountPath);
+      return true;
+    } catch (error) {
+      if (!this.googleServiceAccountMissingLogged) {
+        console.error(
+          `Thiếu file chứng thực Google API: ${this.googleServiceAccountPath}. Bỏ qua các tác vụ cần ${context} cho đến khi thêm file này.`,
+        );
+        this.googleServiceAccountMissingLogged = true;
+      }
+      return false;
+    }
+  }
 
   /**
    * Tải tất cả file trong folder Google Drive về máy
@@ -128,18 +146,24 @@ class UpdateRoomSari {
    * @param {string} localFolder - Tên thư mục local để lưu file
    */
   async downloadAllFilesFromFolder(driveLink, room, localFolder = "downloads") {
-    if (await this.checkUploadFile(`rooms/${room.id}/photos`, this.BUCKETNAME)) {
+    if (!(await this.ensureGoogleServiceAccount("Google Drive"))) {
+      return;
+    }
+
+    if (
+      await this.checkUploadFile(`rooms/${room.id}/photos`, this.BUCKETNAME)
+    ) {
       console.log(`Room ${room.id} has been uploaded to minio`);
-      return
+      return;
     }
     const folderId = this.extractFolderId(driveLink);
 
     if (!folderId) {
-      return
+      return;
     }
 
     const auth = new google.auth.GoogleAuth({
-      keyFile: "ggsheets.json",
+      keyFile: this.googleServiceAccountPath,
       scopes: ["https://www.googleapis.com/auth/drive.readonly"],
     });
     // const client = await auth.getClient();
@@ -156,7 +180,7 @@ class UpdateRoomSari {
     const imageFiles = await this.listDriveImagesInFolder(auth, folderId);
 
     if (imageFiles.length === 0) {
-      console.log('📂 Không có ảnh nào trong folder Google Drive.');
+      console.log("📂 Không có ảnh nào trong folder Google Drive.");
       return;
     }
     const delayMs = 1000; // Thời gian chờ giữa các lần tải (1 giây)
@@ -164,21 +188,20 @@ class UpdateRoomSari {
     for (let i = 0; i < imageFiles.length; i++) {
       const file = imageFiles[i];
       const res = await drive.files.get(
-        { fileId: file.id, alt: 'media' },
-        { responseType: 'stream' }
+        { fileId: file.id, alt: "media" },
+        { responseType: "stream" },
       );
 
       const ext = path.extname(file.name);
       const objectName = `rooms/${room.id}/photos/${room.id}_${i}${ext}`;
       await this.uploadToMinIO(res.data, objectName, this.BUCKETNAME);
 
-
       // Sleep sau mỗi lần tải
       console.log(`⏳ Đợi ${delayMs}ms trước khi tải ảnh tiếp theo...`);
       await this.sleep(delayMs); // Dừng 1 giây giữa các lần upload để tránh quá tải
     }
 
-    console.log('✅ Upload hoàn tất!');
+    console.log("✅ Upload hoàn tất!");
   }
 
   convertDescription2Extension(description) {
@@ -190,7 +213,7 @@ class UpdateRoomSari {
 
     for (const [code, patterns] of Object.entries(extension)) {
       for (const pattern of patterns) {
-        const regex = new RegExp(`\\b${pattern}\\b`, 'i');
+        const regex = new RegExp(`\\b${pattern}\\b`, "i");
         if (regex.test(normalizedDesc)) {
           matched.set(code, true);
           break;
@@ -199,7 +222,7 @@ class UpdateRoomSari {
     }
 
     for (const group of this.priorityGroups) {
-      const found = group.find(code => matched.has(code));
+      const found = group.find((code) => matched.has(code));
       if (found) {
         result.add(found);
       } else {
@@ -220,30 +243,34 @@ class UpdateRoomSari {
   }
 
   async removeVietnameseTones(str) {
-    return str.normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/,/g, "").toLowerCase().trim();
+    return str
+      .normalize("NFD")
+      .replace(/[̀-ͯ]/g, "")
+      .replace(/,/g, "")
+      .toLowerCase()
+      .trim();
   }
 
   toSlug(str) {
     return str
       .toLowerCase()
-      .replace(/đ/g, 'd')                   // chuyển đ → d
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')      // bỏ dấu
-      .replace(/[^a-z0-9\s-]/g, '')
+      .replace(/đ/g, "d") // chuyển đ → d
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "") // bỏ dấu
+      .replace(/[^a-z0-9\s-]/g, "")
       .trim()
-      .replace(/\s+/g, '-')
-      .replace(/-+/g, '-');
+      .replace(/\s+/g, "-")
+      .replace(/-+/g, "-");
   }
-
 
   async fuzzySearch(searchTerm, list) {
     // if (searchTerm.includes('Ngõ 52 Quan Nhân')) console.log(searchTerm);
 
     // Pre-processing to remove text in parentheses to improve match
-    let processedSearchTerm = searchTerm.replace(/\s*\(.*?\)\s*/g, '').trim();
+    let processedSearchTerm = searchTerm.replace(/\s*\(.*?\)\s*/g, "").trim();
 
     const fuse = new Fuse(list, {
-      keys: ['address'],
+      keys: ["address"],
       includeScore: true,
       threshold: 0.5, // Tăng ngưỡng lệch để tìm kiếm rộng hơn
     });
@@ -251,13 +278,18 @@ class UpdateRoomSari {
     // Tìm kiếm với fuse
     const result = fuse.search(processedSearchTerm);
     if (result.length > 0) {
-      console.log(`Chuỗi gần nhất: ${result[0].item.address} với chuỗi gốc ${searchTerm} (độ chính xác: ${result[0].score.toFixed(2)})`);
+      console.log(
+        `Chuỗi gần nhất: ${result[0].item.address} với chuỗi gốc ${searchTerm} (độ chính xác: ${result[0].score.toFixed(2)})`,
+      );
       return result[0].item;
     }
 
     // Fallback: Tìm cứng theo chuỗi slug (giữ lại logic cũ phòng trường hợp fuse không tìm ra)
     for (let item of list) {
-      if (item.address && this.toSlug(item.address).includes(this.toSlug(processedSearchTerm))) {
+      if (
+        item.address &&
+        this.toSlug(item.address).includes(this.toSlug(processedSearchTerm))
+      ) {
         return item;
       }
     }
@@ -276,7 +308,7 @@ class UpdateRoomSari {
     if (match) {
       return {
         spreadsheetId: match[1],
-        gid: match[2]
+        gid: match[2],
       };
     } else {
       return { spreadsheetId: null, gid: null };
@@ -313,8 +345,12 @@ class UpdateRoomSari {
   }
 
   async spreadsheets(spreadsheetId, targetGid) {
+    if (!(await this.ensureGoogleServiceAccount("Google Sheets"))) {
+      return null;
+    }
+
     const auth = new google.auth.GoogleAuth({
-      keyFile: "ggsheets.json",
+      keyFile: this.googleServiceAccountPath,
       scopes: ["https://www.googleapis.com/auth/spreadsheets.readonly"],
     });
 
@@ -322,7 +358,9 @@ class UpdateRoomSari {
       const sheets = google.sheets({ version: "v4", auth });
       // 📌 Lấy danh sách sheet để tìm sheet có `gid`
       const sheetInfo = await sheets.spreadsheets.get({ spreadsheetId });
-      const sheet = sheetInfo.data.sheets.find(s => s.properties.sheetId == targetGid);
+      const sheet = sheetInfo.data.sheets.find(
+        (s) => s.properties.sheetId == targetGid,
+      );
 
       if (!sheet) {
         throw new Error(`Không tìm thấy sheet với gid=${targetGid}`);
@@ -338,48 +376,43 @@ class UpdateRoomSari {
         includeGridData: true,
         // fields: "sheets.data.rowData.values.effectiveFormat.backgroundColor"
       });
-      const getRows = await sheets.spreadsheets.values.get({ spreadsheetId, range: sheetTitle });
-      const rows = getRows.data.values;
-      const data = response.data.sheets[0].data[0].rowData;
-      if (data && data.length && rows?.length) {
-        const jsonRows = rows.map((row, rowIndex) => {
-          const obj = {};
-          row.forEach(async (value, colIndex) => {
-            const cell = data[rowIndex]?.values[colIndex];
-            const backgroundColor = cell?.effectiveFormat?.backgroundColor;
-            const textColor =
-              cell?.effectiveFormat?.textFormat?.foregroundColor;
-            const backgroundColorHex = backgroundColor
-              ? this.rgbaToHex(
-                backgroundColor.red,
-                backgroundColor.green,
-                backgroundColor.blue,
-                backgroundColor.alpha
-              )
-              : null;
-            const textColorHex = textColor
-              ? this.rgbaToHex(
-                textColor.red,
-                textColor.green,
-                textColor.blue,
-                textColor.alpha
-              )
-              : null;
+      const data = response.data.sheets?.[0]?.data?.[0]?.rowData || [];
+      if (data.length) {
+        const jsonRows = data
+          .map((row) => {
+            const obj = {};
+            (row.values || []).forEach((cell, colIndex) => {
+              const backgroundColor = cell?.effectiveFormat?.backgroundColor;
+              const textColor =
+                cell?.effectiveFormat?.textFormat?.foregroundColor;
+              const backgroundColorHex = backgroundColor
+                ? this.rgbaToHex(
+                    backgroundColor.red,
+                    backgroundColor.green,
+                    backgroundColor.blue,
+                    backgroundColor.alpha,
+                  )
+                : null;
+              const textColorHex = textColor
+                ? this.rgbaToHex(
+                    textColor.red,
+                    textColor.green,
+                    textColor.blue,
+                    textColor.alpha,
+                  )
+                : null;
 
-            const hyperlink =
-              cell?.hyperlink ||
-              cell?.textFormatRuns?.find((run) => run.format.link)?.format.link
-                .uri ||
-              null;
-            obj[`field${colIndex}`] = {
-              value,
-              bgColor: backgroundColorHex,
-              textColor: textColorHex,
-              hyperlink: hyperlink,
-            };
-          });
-          return obj;
-        });
+              const hyperlink = this.getCellHyperlink(cell);
+              obj[`field${colIndex}`] = {
+                value: this.getCellValue(cell),
+                bgColor: backgroundColorHex,
+                textColor: textColorHex,
+                hyperlink: hyperlink,
+              };
+            });
+            return obj;
+          })
+          .filter((row) => Object.keys(row).length > 0);
 
         return jsonRows;
       } else {
@@ -387,7 +420,10 @@ class UpdateRoomSari {
         return [];
       }
     } catch (error) {
-      console.error(`An error occurred in spreadsheets (${spreadsheetId}, ${targetGid}):`, error);
+      console.error(
+        `An error occurred in spreadsheets (${spreadsheetId}, ${targetGid}):`,
+        error,
+      );
     }
   }
 
@@ -404,6 +440,126 @@ class UpdateRoomSari {
     const hexAlpha = a !== undefined ? toHex(a) : "";
 
     return `#${hexRed}${hexGreen}${hexBlue}${hexAlpha}`;
+  }
+
+  getCellValue(cell) {
+    if (!cell) {
+      return null;
+    }
+
+    if (cell.formattedValue !== undefined) {
+      return cell.formattedValue;
+    }
+
+    const effectiveValue = cell.effectiveValue || {};
+    const valueKeys = [
+      "stringValue",
+      "numberValue",
+      "boolValue",
+      "formulaValue",
+    ];
+
+    for (const key of valueKeys) {
+      if (effectiveValue[key] !== undefined) {
+        return effectiveValue[key];
+      }
+    }
+
+    return null;
+  }
+
+  getCellHyperlink(cell) {
+    return (
+      cell?.hyperlink ||
+      cell?.textFormatRuns?.find((run) => run?.format?.link?.uri)?.format?.link
+        ?.uri ||
+      null
+    );
+  }
+
+  extractPriceToken(text) {
+    if (!text) {
+      return null;
+    }
+
+    const normalizedText = text.toString().trim();
+    const patterns = [
+      /\b(?:(?:giá|gia)\s*:?\s*)?\d+(?:[.,]\d+)?\s*(?:tr|triệu|trieu|m|k)\d*\b/gi,
+      /\b(?:(?:giá|gia)\s*:?\s*)?\d{1,3}(?:[.,]\d{3})+\b/g,
+      /\b(?:(?:giá|gia)\s*:?\s*)?\d{6,}\b/g,
+    ];
+
+    const matches = [];
+    patterns.forEach((pattern) => {
+      const found = normalizedText.match(pattern);
+      if (found?.length) {
+        matches.push(...found);
+      }
+    });
+
+    if (matches.length) {
+      return matches[matches.length - 1].trim();
+    }
+
+    const lines = normalizedText
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+
+    return (
+      lines.find((line) =>
+        /(?:\b(?:giá|gia)\b|\d+(?:[.,]\d+)?\s*(?:tr|triệu|trieu|m|k)\d*|\d{1,3}(?:[.,]\d{3})+|\d{6,})/i.test(
+          line,
+        ),
+      ) || null
+    );
+  }
+
+  splitCombinedRoomPrice(rawValue, priceRaw, metadata) {
+    if (rawValue == null) {
+      return { roomRaw: rawValue, priceRaw };
+    }
+
+    let roomRaw = rawValue
+      .toString()
+      .replace(/\u00a0/g, " ")
+      .trim();
+    let detectedPrice = priceRaw;
+
+    if (metadata?.split && roomRaw.includes(metadata.split)) {
+      const parts = roomRaw
+        .split(metadata.split)
+        .map((part) => part.trim())
+        .filter((part) => part !== "");
+
+      if (parts.length > 1) {
+        roomRaw = parts[metadata.before === 1 ? 0 : 1] || roomRaw;
+        detectedPrice = parts[metadata.before === 3 ? 0 : 1] || detectedPrice;
+        return { roomRaw, priceRaw: detectedPrice };
+      }
+    }
+
+    const extractedPrice = this.extractPriceToken(roomRaw);
+    if (!extractedPrice) {
+      return { roomRaw, priceRaw: detectedPrice };
+    }
+
+    if (this.isEmpty(detectedPrice)) {
+      detectedPrice = extractedPrice;
+    }
+
+    const cleanedRoom = roomRaw
+      .replace(extractedPrice, " ")
+      .replace(/\b(?:giá|gia)\b\s*:?/gi, " ")
+      .replace(/[\r\n|]+/g, " ")
+      .replace(/\s{2,}/g, " ")
+      .replace(/^[\s\-–:|]+|[\s\-–:|]+$/g, "")
+      .trim();
+
+    return {
+      roomRaw: cleanedRoom || roomRaw,
+      priceRaw: detectedPrice,
+    };
   }
 
   getAllDuplicateIndexes(arr) {
@@ -428,16 +584,21 @@ class UpdateRoomSari {
   }
 
   getRangeFromSheetData(data, rangeStr) {
-    const [start, end] = rangeStr.split(':');
+    const [start, end] = rangeStr.split(":");
 
     // Chuyển chữ cột sang số (A => 0, H => 7)
-    const colToIndex = col => {
-      return col.toUpperCase().split('').reduce((acc, char) => acc * 26 + (char.charCodeAt(0) - 64), 0) - 1;
+    const colToIndex = (col) => {
+      return (
+        col
+          .toUpperCase()
+          .split("")
+          .reduce((acc, char) => acc * 26 + (char.charCodeAt(0) - 64), 0) - 1
+      );
     };
 
-    const getRowCol = ref => {
+    const getRowCol = (ref) => {
       const match = ref.match(/^([A-Z]+)(\d+)$/);
-      if (!match) throw new Error('Invalid cell ref');
+      if (!match) throw new Error("Invalid cell ref");
       const [, col, row] = match;
       return { row: parseInt(row, 10) - 1, col: colToIndex(col) };
     };
@@ -446,40 +607,47 @@ class UpdateRoomSari {
     const { row: endRow, col: endCol } = getRowCol(end);
 
     // Xử lý mảng object
-    const result = data.slice(startRow, endRow + 1).map(rowObj => {
+    const result = data.slice(startRow, endRow + 1).map((rowObj) => {
       const row = [];
       for (let i = startCol; i <= endCol; i++) {
-        row.push(rowObj[`field${i}`].value || '');
+        row.push(rowObj[`field${i}`].value || "");
       }
       return row;
     });
 
-    return result.join('. ');
+    return result.join(". ");
   }
 
   async readGoogleDocByLink(docUrl) {
     if (docUrl == null || docUrl == undefined) return "";
     if (!docUrl.startsWith("https://docs.google.com/document/d/")) {
-      return ""
+      return "";
     }
     const documentId = this.extractDocumentId(docUrl);
 
     if (!documentId) {
-      return ""
+      return "";
+    }
+
+    if (!(await this.ensureGoogleServiceAccount("Google Docs"))) {
+      return "";
     }
 
     // Xác thực OAuth2
     const auth = new google.auth.GoogleAuth({
-      keyFile: "ggsheets.json", // thay bằng path thật
+      keyFile: this.googleServiceAccountPath, // thay bằng path thật
       scopes: [
         "https://www.googleapis.com/auth/documents.readonly",
-        "https://www.googleapis.com/auth/drive.readonly"
+        "https://www.googleapis.com/auth/drive.readonly",
       ],
     });
 
     try {
       const drive = google.drive({ version: "v3", auth });
-      const metadata = await drive.files.get({ fileId: documentId, fields: "mimeType, name" });
+      const metadata = await drive.files.get({
+        fileId: documentId,
+        fields: "mimeType, name",
+      });
 
       let text = "";
       if (metadata.data.mimeType === "application/vnd.google-apps.document") {
@@ -496,25 +664,32 @@ class UpdateRoomSari {
           }
         }
       } else if (
-        metadata.data.mimeType === "application/vnd.openxmlformats-officedocument.wordprocessingml.document" ||
+        metadata.data.mimeType ===
+          "application/vnd.openxmlformats-officedocument.wordprocessingml.document" ||
         metadata.data.mimeType === "application/msword"
       ) {
         // Tải file .docx / .doc về dưới dạng buffer và đọc bằng mammoth
         const res = await drive.files.get(
           { fileId: documentId, alt: "media" },
-          { responseType: "arraybuffer" }
+          { responseType: "arraybuffer" },
         );
-        const result = await mammoth.extractRawText({ buffer: Buffer.from(res.data) });
+        const result = await mammoth.extractRawText({
+          buffer: Buffer.from(res.data),
+        });
         text = result.value;
       } else {
-        console.warn(`⚠️ Bỏ qua: File "${metadata.data.name}" (${documentId}) là định dạng ${metadata.data.mimeType}, không hỗ trợ đọc nội dung.`);
+        console.warn(
+          `⚠️ Bỏ qua: File "${metadata.data.name}" (${documentId}) là định dạng ${metadata.data.mimeType}, không hỗ trợ đọc nội dung.`,
+        );
         return "";
       }
 
       return text;
     } catch (error) {
       if (error.code === 403 || error.code === 404) {
-        console.error(`❌ Không có quyền truy cập hoặc không tìm thấy Doc: ${docUrl}`);
+        console.error(
+          `❌ Không có quyền truy cập hoặc không tìm thấy Doc: ${docUrl}`,
+        );
       } else {
         console.error(`❌ Lỗi khi đọc Doc (${docUrl}): ${error.message}`);
       }
@@ -527,7 +702,9 @@ class UpdateRoomSari {
       value == null || // null hoặc undefined
       (typeof value === "string" && value.trim() === "") ||
       (Array.isArray(value) && value.length === 0) ||
-      (typeof value === "object" && !Array.isArray(value) && Object.keys(value).length === 0)
+      (typeof value === "object" &&
+        !Array.isArray(value) &&
+        Object.keys(value).length === 0)
     );
   }
 
@@ -536,7 +713,7 @@ class UpdateRoomSari {
       let sheetData;
       if (huydev.if == "caocap") {
         const { spreadsheetId, gid } = await this.extractGoogleSheetInfo(
-          huydev.link
+          huydev.link,
         );
         sheetData = await this.spreadsheets(spreadsheetId, gid);
       }
@@ -551,17 +728,20 @@ class UpdateRoomSari {
         xlsx.utils.book_append_sheet(workbook, worksheet, "Sheet1");
         sheetData = xlsx.utils.sheet_to_json(worksheet);
       }
+      if (sheetData === null) {
+        return null;
+      }
       if (!sheetData) {
-        return []
+        return [];
       }
       let results = sheetData;
 
-      let header = []
+      let header = [];
       if (huydev.header) {
         header = results[huydev.header];
       }
       // Ghi nhận tổng số phòng ban đầu (trước khi lọc theo trạng thái exit/kín)
-      let initialValidRooms = results.filter(row => {
+      let initialValidRooms = results.filter((row) => {
         let addr = row[`field${huydev.address_column[0]}`]?.value;
         if (!addr || addr.toLowerCase().trim() === "địa chỉ") return false;
         let room = row[`field${huydev.room_column[0]}`]?.value;
@@ -574,8 +754,8 @@ class UpdateRoomSari {
         results = results.filter(
           (row) =>
             !huydev.exitBackgroundColor.includes(
-              row[`field${huydev.exitColumnColor}`]?.bgColor
-            )
+              row[`field${huydev.exitColumnColor}`]?.bgColor,
+            ),
         );
       }
       // text color
@@ -583,13 +763,15 @@ class UpdateRoomSari {
         results = results.filter(
           (row) =>
             !huydev.exitTextColor.includes(
-              row[`field${huydev.exitColumnColor}`]?.textColor
-            )
+              row[`field${huydev.exitColumnColor}`]?.textColor,
+            ),
         );
       }
       // text
       if (huydev.exitColumn !== null && huydev.exit.length > 0) {
-        let exit = (huydev.exit || []).map(item => item?.toLowerCase().trim());
+        let exit = (huydev.exit || []).map((item) =>
+          item?.toLowerCase().trim(),
+        );
         results = results.filter((row) => {
           let cellValue = row[`field${huydev.exitColumn}`]?.value;
           let text = cellValue ? cellValue.toString().trim().toLowerCase() : "";
@@ -621,10 +803,10 @@ class UpdateRoomSari {
         ...huydev.address_column,
         ...huydev.room_column,
         ...huydev.building_code_column,
-        ...huydev.price_column
+        ...huydev.price_column,
       ];
       const findDouble = this.getAllDuplicateIndexes(combinedColumns);
-      let datas = []
+      let datas = [];
       let count = 0;
       let address;
       for (let row of results) {
@@ -632,8 +814,15 @@ class UpdateRoomSari {
         // if(huydev?.header && count <= huydev.header) {
         //   continue; // Bỏ qua các hàng trước header
         // }
-        if (!this.isEmpty(huydev?.columnVertical) && !this.isEmpty(huydev?.colorExitVerticalBg)) {
-          if (row[`field${huydev.columnVertical}`]?.bgColor.includes(huydev.colorExitVerticalBg)) {
+        if (
+          !this.isEmpty(huydev?.columnVertical) &&
+          !this.isEmpty(huydev?.colorExitVerticalBg)
+        ) {
+          if (
+            row[`field${huydev.columnVertical}`]?.bgColor.includes(
+              huydev.colorExitVerticalBg,
+            )
+          ) {
             address = row[`field${huydev.columnVertical}`]?.value;
             if (address.includes(":")) {
               address = address.split(":")[1].trim(); // Lấy phần sau dấu ":"
@@ -642,7 +831,11 @@ class UpdateRoomSari {
           }
         } else {
           let tempAddr = row[`field${huydev.address_column[0]}`]?.value; // Lấy địa chỉ từ cột đã chỉ định
-          if (tempAddr !== undefined && tempAddr !== null && tempAddr.toString().trim() !== "") {
+          if (
+            tempAddr !== undefined &&
+            tempAddr !== null &&
+            tempAddr.toString().trim() !== ""
+          ) {
             address = tempAddr;
           }
         }
@@ -668,18 +861,33 @@ class UpdateRoomSari {
             }
 
             // Prioritize Google Doc content
-            if (hyperlink && hyperlink.includes("docs.google.com/document/d/")) {
+            if (
+              hyperlink &&
+              hyperlink.includes("docs.google.com/document/d/")
+            ) {
               const content = await this.readGoogleDocByLink(hyperlink);
               if (content) docContents.push(content);
-            } else if (cellValue && cellValue.toString().includes("docs.google.com/document/d/")) {
-              const urlMatch = cellValue.toString().match(/https:\/\/docs\.google\.com\/document\/d\/[a-zA-Z0-9_-]+/);
+            } else if (
+              cellValue &&
+              cellValue.toString().includes("docs.google.com/document/d/")
+            ) {
+              const urlMatch = cellValue
+                .toString()
+                .match(
+                  /https:\/\/docs\.google\.com\/document\/d\/[a-zA-Z0-9_-]+/,
+                );
               if (urlMatch) {
                 const content = await this.readGoogleDocByLink(urlMatch[0]);
                 if (content) docContents.push(content);
               }
             } else if (cellValue) {
-              const headerVal = (typeof item === "number") ? (header[`field${item}`]?.value || "") : "";
-              textContents.push(headerVal ? `${headerVal}: ${cellValue}` : cellValue);
+              const headerVal =
+                typeof item === "number"
+                  ? header[`field${item}`]?.value || ""
+                  : "";
+              textContents.push(
+                headerVal ? `${headerVal}: ${cellValue}` : cellValue,
+              );
             }
           }
 
@@ -689,24 +897,61 @@ class UpdateRoomSari {
         const roomCols = huydev.room_column;
         const priceCols = huydev.price_column;
         const bldCol = huydev.building_code_column[0];
+        const fallbackRoomCol = huydev.column?.[1] ?? null;
+        const fallbackPriceCol = huydev.column?.[3] ?? null;
 
-        const buildingCode = (bldCol !== null && row[`field${bldCol}`]?.value) ? row[`field${bldCol}`]?.value : null;
+        const buildingCode =
+          bldCol !== null && row[`field${bldCol}`]?.value
+            ? row[`field${bldCol}`]?.value
+            : null;
 
         roomCols.forEach((roomCol, i) => {
-          const priceCol = (priceCols && priceCols[i] !== undefined) ? priceCols[i] : (priceCols ? priceCols[0] : null);
-          if (roomCol === null || !row[`field${roomCol}`]?.value) return;
+          const priceCol =
+            priceCols && priceCols[i] !== undefined
+              ? priceCols[i]
+              : priceCols
+                ? priceCols[0]
+                : null;
+          const effectiveRoomCol =
+            roomCol !== null && row[`field${roomCol}`]?.value
+              ? roomCol
+              : fallbackRoomCol !== null &&
+                  fallbackRoomCol !== roomCol &&
+                  row[`field${fallbackRoomCol}`]?.value
+                ? fallbackRoomCol
+                : roomCol;
+          const effectivePriceCol =
+            priceCol !== null && !this.isEmpty(row[`field${priceCol}`]?.value)
+              ? priceCol
+              : fallbackPriceCol !== null &&
+                  fallbackPriceCol !== priceCol &&
+                  !this.isEmpty(row[`field${fallbackPriceCol}`]?.value)
+                ? fallbackPriceCol
+                : priceCol;
+          if (
+            effectiveRoomCol === null ||
+            !row[`field${effectiveRoomCol}`]?.value
+          )
+            return;
 
-          let roomRaw = row[`field${roomCol}`]?.value;
-          let priceRaw = (priceCol !== null) ? row[`field${priceCol}`]?.value : null;
+          let roomRaw = row[`field${effectiveRoomCol}`]?.value;
+          let priceRaw =
+            effectivePriceCol !== null
+              ? row[`field${effectivePriceCol}`]?.value
+              : null;
 
-          if (huydev.metadata && roomCol === priceCol) {
-            const parts = roomRaw.toString().split(huydev.metadata.split);
-            if (parts.length > 1) {
-              // Based on old logic: ROOM is at index 1, PRICE is at index 3.
-              // If metadata.before === 1, ROOM takes parts[0], PRICE takes parts[1].
-              roomRaw = parts[huydev.metadata.before === 1 ? 0 : 1]?.trim();
-              priceRaw = parts[huydev.metadata.before === 3 ? 0 : 1]?.trim();
-            }
+          if (
+            huydev.metadata ||
+            effectiveRoomCol === effectivePriceCol ||
+            this.isEmpty(priceRaw)
+          ) {
+            const parsedRoom = this.splitCombinedRoomPrice(
+              roomRaw,
+              priceRaw,
+              huydev.metadata,
+            );
+            roomRaw = parsedRoom.roomRaw;
+            priceRaw = parsedRoom.priceRaw;
           }
 
           datas.push({
@@ -725,7 +970,7 @@ class UpdateRoomSari {
           !row.ADDRESS ||
           !row.ROOMS ||
           row.ADDRESS.toLowerCase().trim() !== "địa chỉ" ||
-          row.ADDRESS.toLowerCase().trim() !== ''
+          row.ADDRESS.toLowerCase().trim() !== "",
       );
 
       return datas;
@@ -762,52 +1007,98 @@ class UpdateRoomSari {
       await fs.writeFile("thong_ke.txt", "");
       await sendTelegramMessage("Bắt đầu cập nhật...");
       let investors = [];
-      let flag = false
+      let flag = false;
       for (let huydev of this.LIST_GGSHEET) {
         if (flag || huydev.id >= this.START_ID) {
-          flag = true
+          flag = true;
         } else {
-          continue
+          continue;
         }
 
         if (!cdtStats[huydev.id]) {
-          cdtStats[huydev.id] = { trong: 0, taoMoi: 0, error: false, empty: true, totalDong: 0, link: huydev.link };
+          cdtStats[huydev.id] = {
+            trong: 0,
+            taoMoi: 0,
+            error: false,
+            empty: true,
+            totalDong: 0,
+            link: huydev.link,
+          };
         }
 
         let missingAddresses = new Set();
 
         console.log(
-          `------------------------------------------------------- ${huydev.web} ------------------------------------------------------------------ `
+          `------------------------------------------------------- ${huydev.web} ------------------------------------------------------------------ `,
         );
         const formattedDate = this.getFormattedDate();
         const entryExitsRun = `${huydev.web}|${formattedDate}|TRUE`;
         const exitRunMismatch = await this.checkIfEntryExists(
           "exits.txt",
-          entryExitsRun
+          entryExitsRun,
         );
         if (!exitRunMismatch) {
-          // run 
+          // run
           try {
             for (let idSheetUrl of huydev.list_address) {
-              const searchRealnews = await this.searchRealnewByInvestor(
-                huydev.id
-              );
-              console.log(`[DEBUG] CDT ${huydev.id} found ${searchRealnews.content.length} buildings on web.`);
-              searchRealnews.content.forEach(b => console.log(`  - Web Building: ${b.id} | ${b.code} | ${b.address_valid}`));
+              const initialProcessedData = await this.processCsvData(huydev);
+              if (initialProcessedData === null) {
+                console.log("link báº£ng hÃ ng::", huydev.link);
+                console.log(
+                  "Báº£ng hÃ ng nÃ y bá»‹ lá»—i trÃªn ggsheet. Bá» qua khóa/cáº­p nháº­t phÃ²ng cho sheet nÃ y.",
+                );
+                cdtStats[huydev.id].error = true;
+                break;
+              }
+              let processedData = initialProcessedData;
+              console.log("Sá» LÆ¯á»¢NG Báº¢NG HÃ€NG ", processedData?.length);
+              if (!initialProcessedData?.length) {
+                console.log(
+                  "KhÃ´ng cÃ³ dá»¯ liá»‡u Ä‘á»ƒ xá»­ lÃ½. Bá» qua khóa/cáº­p nháº­t phÃ²ng cho sheet nÃ y.",
+                );
+                continue;
+              }
 
-              if (huydev?.id && !investors.includes(huydev.id)) {
+              const investorLookupId = huydev.web_investor_id ?? huydev.id;
+              const searchRealnews = await this.searchRealnewByInvestor(
+                investorLookupId,
+              );
+              const shouldSyncInvestorRooms =
+                investorLookupId &&
+                (huydev.sync_full_investor_rooms ??
+                  investorLookupId === huydev.id);
+              console.log(
+                `[DEBUG] CDT ${investorLookupId} found ${searchRealnews.content.length} buildings on web.`,
+              );
+              searchRealnews.content.forEach((b) =>
+                console.log(
+                  `  - Web Building: ${b.id} | ${b.code} | ${b.address_valid}`,
+                ),
+              );
+
+              if (
+                shouldSyncInvestorRooms &&
+                !investors.includes(investorLookupId)
+              ) {
                 // update all room of realnews kín
                 for (let item of searchRealnews.content) {
                   const searchRooms = await this.searchRoom(item.id);
-                  console.log(`Đang cập nhật phòng kín cho tòa nhà ${item.id} - ${item.code} - ${item.address_valid} - ${searchRooms?.content?.length} phòng`);
+                  console.log(
+                    `Đang cập nhật phòng kín cho tòa nhà ${item.id} - ${item.code} - ${item.address_valid} - ${searchRooms?.content?.length} phòng`,
+                  );
                   await this.updateRoomByRealnew(searchRooms?.content || []);
                 }
-                investors.push(huydev.id);
+                investors.push(investorLookupId);
+              } else if (
+                investorLookupId &&
+                !shouldSyncInvestorRooms
+              ) {
+                console.log(
+                  `[DEBUG] Skip bulk room reset for ${huydev.web} because it is using web investor ${investorLookupId}.`,
+                );
               }
 
-              const processedData = await this.processCsvData(
-                huydev
-              );
+              processedData = initialProcessedData;
               if (!processedData) {
                 console.log("link bảng hàng::", huydev.link);
                 console.log("Bảng hàng này bị lỗi trên ggsheet.");
@@ -816,23 +1107,29 @@ class UpdateRoomSari {
               }
               console.log("SỐ LƯỢNG BẢNG HÀNG ", processedData?.length);
 
-
               if (processedData?.length > 0) {
-                cdtStats[huydev.id].totalDong += (huydev.totalPhongLayDuoc || processedData.length);
+                cdtStats[huydev.id].totalDong +=
+                  huydev.totalPhongLayDuoc || processedData.length;
                 cdtStats[huydev.id].empty = false;
                 for (let row of processedData) {
-
                   if (
                     row.hasOwnProperty("ADDRESS") &&
                     row.hasOwnProperty("ROOMS") &&
                     row["ADDRESS"] !== ""
                   ) {
                     if (row["ADDRESS"] && row["ROOMS"]) {
-                      console.log(`[DEBUG] Row processing: ADDRESS="${row["ADDRESS"]}" ROOMS="${row["ROOMS"]}"`);
+                      console.log(
+                        `[DEBUG] Row processing: ADDRESS="${row["ADDRESS"]}" ROOMS="${row["ROOMS"]}"`,
+                      );
                       if (searchRealnews && searchRealnews.content.length > 0) {
-                        const item = await this.fuzzySearch(row["ADDRESS"], searchRealnews.content)
+                        const item = await this.fuzzySearch(
+                          row["ADDRESS"],
+                          searchRealnews.content,
+                        );
                         if (item) {
-                          console.log(`[DEBUG] Matched "${row["ADDRESS"]}" to building ${item.id} (${item.address_valid})`);
+                          console.log(
+                            `[DEBUG] Matched "${row["ADDRESS"]}" to building ${item.id} (${item.address_valid})`,
+                          );
                           const searchRooms = await this.searchRoom(item.id);
 
                           if (searchRooms?.content) {
@@ -840,16 +1137,17 @@ class UpdateRoomSari {
                             const roomsInput = this.convertRoom(row["ROOMS"]);
                             const matchedRoomIds = new Set();
                             for (const roomRef of roomsInput) {
-                              const roomNumbersArray = await this.replaceAbbreviations(
-                                roomRef,
-                                huydev.type
-                              );
+                              const roomNumbersArray =
+                                await this.replaceAbbreviations(
+                                  roomRef,
+                                  huydev.type,
+                                );
 
                               for (const roomNumber of roomNumbersArray) {
                                 const room = searchRooms?.content.find(
                                   (room) =>
                                     room.name.trim().toLowerCase() ==
-                                    roomNumber.trim().toLowerCase()
+                                    roomNumber.trim().toLowerCase(),
                                 );
 
                                 if (room && !matchedRoomIds.has(room.id)) {
@@ -858,20 +1156,23 @@ class UpdateRoomSari {
                                   // Luôn đếm là phòng trống trong báo cáo nếu thấy trong sheet
                                   this.incrementRunStats(huydev, item, "trong");
 
-                                  const formattedDateIter = this.getFormattedDate();
-                                  const entryContent = `${huydev.link + idSheetUrl
-                                    }|${item.id}|${item.code}|${row["ADDRESS"]
-                                    }|${room.id}|${roomNumber}|${formattedDateIter}`;
+                                  const formattedDateIter =
+                                    this.getFormattedDate();
+                                  const entryContent = `${
+                                    huydev.link + idSheetUrl
+                                  }|${item.id}|${item.code}|${
+                                    row["ADDRESS"]
+                                  }|${room.id}|${roomNumber}|${formattedDateIter}`;
 
                                   const unlockedRoomsContent =
                                     await this.checkIfEntryExists(
                                       "capnhattrong.txt",
-                                      entryContent
+                                      entryContent,
                                     );
 
                                   if (!unlockedRoomsContent) {
                                     console.log(
-                                      `Đã tìm thấy phòng ${roomNumber}, đang gọi unlockRoom...`
+                                      `Đã tìm thấy phòng ${roomNumber}, đang gọi unlockRoom...`,
                                     );
                                     await this.updateRoom_RONG_PRICE_FB_DRIVER(
                                       room,
@@ -879,48 +1180,61 @@ class UpdateRoomSari {
                                       item,
                                       huydev,
                                       idSheetUrl,
-                                      roomNumber
+                                      roomNumber,
                                     );
                                   } else {
                                     console.log(
-                                      `Phòng ${roomNumber} có ID ${room.id} đã được mở khóa.`
+                                      `Phòng ${roomNumber} có ID ${room.id} đã được mở khóa.`,
                                     );
                                   }
                                 } else if (!room) {
                                   // Logic tạo phòng mới nếu không tìm thấy room pattern trên web
                                   // Nhưng chỉ tạo nếu roomNumber này chưa được tạo/xử lý
                                   const formattedDate = this.getFormattedDate();
-                                  const entryContentNotRoom = `${huydev.link + idSheetUrl
-                                    }|${item.code}|${row["ADDRESS"]
-                                    }|${roomNumber}|${formattedDate}`;
+                                  const entryContentNotRoom = `${
+                                    huydev.link + idSheetUrl
+                                  }|${item.code}|${
+                                    row["ADDRESS"]
+                                  }|${roomNumber}|${formattedDate}`;
 
                                   const notFoundRoom =
                                     await this.checkIfEntryExists(
                                       "phongmoi.txt",
-                                      entryContentNotRoom
+                                      entryContentNotRoom,
                                     );
 
                                   if (!notFoundRoom) {
                                     // Tạo phòng mới... (Omitted for brevity, but I should keep it)
 
                                     let data = {
-                                      "real_new_id": item.id,
-                                      "name": roomNumber,
-                                      "price": row["PRICE"] || 0,
-                                      "rent_price_hour": 0,
-                                      "rent_price_day": 0,
-                                      "area": 0,
-                                      "status": "con",
-                                      "empty_room_date": dayjs(new Date()).format('YYYY-MM-DD'),
-                                      "image_link": room?.image_link || row["IMAGE_DRIVER"],
-                                      "origin_link": row["IMAGE_DRIVER"] || "",
-                                      "is_deleted": false,
-                                      "description": row["DESCRIPTIONS"] || "",
+                                      real_new_id: item.id,
+                                      name: roomNumber,
+                                      price: row["PRICE"] || 0,
+                                      rent_price_hour: 0,
+                                      rent_price_day: 0,
+                                      area: 0,
+                                      status: "con",
+                                      empty_room_date: dayjs(new Date()).format(
+                                        "YYYY-MM-DD",
+                                      ),
+                                      image_link:
+                                        room?.image_link || row["IMAGE_DRIVER"],
+                                      origin_link: row["IMAGE_DRIVER"] || "",
+                                      is_deleted: false,
+                                      description: row["DESCRIPTIONS"] || "",
                                     };
                                     const res = await this.createRoom(data);
                                     if (res) {
-                                      this.incrementRunStats(huydev, item, "taoMoi");
-                                      this.incrementRunStats(huydev, item, "trong");
+                                      this.incrementRunStats(
+                                        huydev,
+                                        item,
+                                        "taoMoi",
+                                      );
+                                      this.incrementRunStats(
+                                        huydev,
+                                        item,
+                                        "trong",
+                                      );
                                     }
                                     await this.updateRoom_RONG_PRICE_FB_DRIVER(
                                       res,
@@ -928,17 +1242,19 @@ class UpdateRoomSari {
                                       item,
                                       huydev,
                                       idSheetUrl,
-                                      roomNumber
+                                      roomNumber,
                                     );
                                     await this.appendToFile(
                                       "phongmoi.txt",
-                                      `${huydev.link + idSheetUrl}|${item.code}|${row["ADDRESS"]
-                                      }|${res?.id}|${roomNumber}|${formattedDate}|${huydev.web
-                                      } ${res ? "Tạo phòng mới thành công" : "Tạo phòng mới thất bại"}\n`
+                                      `${huydev.link + idSheetUrl}|${item.code}|${
+                                        row["ADDRESS"]
+                                      }|${res?.id}|${roomNumber}|${formattedDate}|${
+                                        huydev.web
+                                      } ${res ? "Tạo phòng mới thành công" : "Tạo phòng mới thất bại"}\n`,
                                     );
                                   } else {
                                     console.log(
-                                      `Phòng này ${roomNumber} đã tồn tại trong phongmoi.txt`
+                                      `Phòng này ${roomNumber} đã tồn tại trong phongmoi.txt`,
                                     );
                                   }
                                 }
@@ -946,17 +1262,18 @@ class UpdateRoomSari {
                             }
                           } else {
                             console.log(
-                              "No rooms found or searchRooms.content is undefined."
+                              "No rooms found or searchRooms.content is undefined.",
                             );
                           }
                         } else {
                           const formattedDate = this.getFormattedDate();
-                          const entryAddressContent = `${huydev.link + idSheetUrl
-                            }|${row["ADDRESS"]}|${formattedDate}`;
+                          const entryAddressContent = `${
+                            huydev.link + idSheetUrl
+                          }|${row["ADDRESS"]}|${formattedDate}`;
 
                           const noAddress = await this.checkIfEntryExists(
                             "nhamoi.txt",
-                            entryAddressContent
+                            entryAddressContent,
                           );
 
                           if (!noAddress) {
@@ -964,7 +1281,10 @@ class UpdateRoomSari {
                             console.log(`\x1b[31m[DANGER] ${errorMsg}\x1b[0m`);
                             // await sendTelegramMessage(errorMsg);
                             missingAddresses.add(row["ADDRESS"]);
-                            await this.appendToFile("thong_ke.txt", `${this.getFormattedDate()} - KHÔNG TÌM THẤY ĐỊA CHỈ: ${row["ADDRESS"]} - ${huydev.web}\n`);
+                            await this.appendToFile(
+                              "thong_ke.txt",
+                              `${this.getFormattedDate()} - KHÔNG TÌM THẤY ĐỊA CHỈ: ${row["ADDRESS"]} - ${huydev.web}\n`,
+                            );
 
                             const formattedDate = this.getFormattedDate();
 
@@ -1031,74 +1351,87 @@ class UpdateRoomSari {
                             // const res = await this.createRealnew(data);
                             await this.appendToFile(
                               "nhamoi.txt",
-                              `${huydev.link + idSheetUrl}|${row["ADDRESS"]}|${formattedDate}|${huydev.web} \n `
+                              `${huydev.link + idSheetUrl}|${row["ADDRESS"]}|${formattedDate}|${huydev.web} \n `,
                             );
                           } else {
                             console.log(
-                              "Không tìm thấy địa chỉ trùng tên trong web."
+                              "Không tìm thấy địa chỉ trùng tên trong web.",
                             );
                           }
                         }
                       } else {
                         console.log(
-                          "Tìm kiếm " + row["ADDRESS"] + "phòng " + row["ROOMS"],
-                          searchRealnews.content
+                          "Tìm kiếm " +
+                            row["ADDRESS"] +
+                            "phòng " +
+                            row["ROOMS"],
+                          searchRealnews.content,
                         );
 
                         const formattedDate = this.getFormattedDate();
-                        const entryHollowContent = `${huydev.link + idSheetUrl}|${row["ADDRESS"]
-                          }|${row["ROOMS"]}|${formattedDate}`;
+                        const entryHollowContent = `${huydev.link + idSheetUrl}|${
+                          row["ADDRESS"]
+                        }|${row["ROOMS"]}|${formattedDate}`;
 
-                        const arrayHollowAddress = await this.checkIfEntryExists(
-                          "khongcodulieu.txt",
-                          entryHollowContent
-                        );
+                        const arrayHollowAddress =
+                          await this.checkIfEntryExists(
+                            "khongcodulieu.txt",
+                            entryHollowContent,
+                          );
 
                         if (!arrayHollowAddress) {
                           const formattedDate = this.getFormattedDate();
                           await this.appendToFile(
                             "khongcodulieu.txt",
-                            `${huydev.link + idSheetUrl}|${row["ADDRESS"]}|${row["ROOMS"]
-                            }|${formattedDate}|${huydev.web}\n`
+                            `${huydev.link + idSheetUrl}|${row["ADDRESS"]}|${
+                              row["ROOMS"]
+                            }|${formattedDate}|${huydev.web}\n`,
                           );
 
                           const errorMsg = `⚠️ KHÔNG CÓ DỮ LIỆU TÒA NHÀ TRÊN WEB: ${row["ADDRESS"]} (Bảng hàng: ${huydev.web})`;
                           console.log(`\x1b[31m[DANGER] ${errorMsg}\x1b[0m`);
                           // await sendTelegramMessage(errorMsg);
                           missingAddresses.add(row["ADDRESS"]);
-                          await this.appendToFile("thong_ke.txt", `${this.getFormattedDate()} - KHÔNG CÓ DỮ LIỆU TÒA NHÀ TRÊN WEB: ${row["ADDRESS"]} - ${huydev.web}\n`);
+                          await this.appendToFile(
+                            "thong_ke.txt",
+                            `${this.getFormattedDate()} - KHÔNG CÓ DỮ LIỆU TÒA NHÀ TRÊN WEB: ${row["ADDRESS"]} - ${huydev.web}\n`,
+                          );
                         } else {
-                          console.log(`Đã tồn tại dữ liệu trong khongcodulieu.txt`);
+                          console.log(
+                            `Đã tồn tại dữ liệu trong khongcodulieu.txt`,
+                          );
                         }
                       }
                     } else {
                       console.log("Missing data in row:", row);
                       const formattedDate = this.getFormattedDate();
-                      const entryContentroomsMismatch = `${huydev.link + idSheetUrl
-                        }|${row["BUILDING"]}|${row["ADDRESS"]}|${formattedDate}`;
+                      const entryContentroomsMismatch = `${
+                        huydev.link + idSheetUrl
+                      }|${row["BUILDING"]}|${row["ADDRESS"]}|${formattedDate}`;
 
                       const roomsMismatch = await this.checkIfEntryExists(
                         "ggsheet.txt",
-                        entryContentroomsMismatch
+                        entryContentroomsMismatch,
                       );
 
                       if (!roomsMismatch) {
                         const formattedDate = this.getFormattedDate();
                         await this.appendToFile(
                           "ggsheet.txt",
-                          `${huydev.link + idSheetUrl}|${row["BUILDING"]}|${row["ADDRESS"]
-                          }|${formattedDate}|${huydev.web}\n`
+                          `${huydev.link + idSheetUrl}|${row["BUILDING"]}|${
+                            row["ADDRESS"]
+                          }|${formattedDate}|${huydev.web}\n`,
                         );
                       } else {
                         console.log(
-                          `Đã lưu lỗi phòng trống vào file không có phòng ở google sheet.txt`
+                          `Đã lưu lỗi phòng trống vào file không có phòng ở google sheet.txt`,
                         );
                       }
                     }
                   } else {
                     console.log(
                       'Missing "ADDRESS" or "ROOMS" property in row:',
-                      row
+                      row,
                     );
                   }
                 }
@@ -1112,14 +1445,19 @@ class UpdateRoomSari {
                     await this.appendToFile("thong_ke.txt", `${text} \n`);
 
                     if (!cdtStats[stats.cdt]) {
-                      cdtStats[stats.cdt] = { trong: 0, taoMoi: 0, error: false, empty: true, totalDong: 0 };
+                      cdtStats[stats.cdt] = {
+                        trong: 0,
+                        taoMoi: 0,
+                        error: false,
+                        empty: true,
+                        totalDong: 0,
+                      };
                     }
                     cdtStats[stats.cdt].trong += stats.trong;
                     cdtStats[stats.cdt].taoMoi += stats.taoMoi;
                   }
                   this.runStats = {}; // clear for next sheet
                 }
-
               } else {
                 console.log("Không có dữ liệu để xử lý.");
               }
@@ -1127,28 +1465,28 @@ class UpdateRoomSari {
 
             // Gửi báo cáo địa chỉ thiếu sau khi chạy xong 1 CDT
             if (missingAddresses.size > 0) {
-              const missingList = Array.from(missingAddresses).join('\n+ ');
+              const missingList = Array.from(missingAddresses).join("\n+ ");
               const summaryMsg = `❌ DANH SÁCH ĐỊA CHỈ THIẾU (${huydev.web}):\n+ ${missingList}`;
               await sendTelegramMessage(summaryMsg);
             }
             const formattedDate = this.getFormattedDate();
             await this.appendToFile(
               "exits.txt",
-              `${huydev.web}|${formattedDate}|TRUE\n`
+              `${huydev.web}|${formattedDate}|TRUE\n`,
             );
           } catch (err) {
-            console.error('Lỗi trong quá trình chạy' + huydev.web, err);
+            console.error("Lỗi trong quá trình chạy" + huydev.web, err);
             cdtStats[huydev.id].error = true;
             const formattedDate = this.getFormattedDate();
             await this.appendToFile(
               "exits.txt",
-              `${huydev.web}|${formattedDate}|FALSE\n`
+              `${huydev.web}|${formattedDate}|FALSE\n`,
             );
           }
           // quit
         } else {
           console.log(
-            `Link GGSHEET + ${huydev.web} đã được thực thi. nếu muốn chạy lại vui lòng vào exits.txt để cập nhật thành false hoặc delete.`
+            `Link GGSHEET + ${huydev.web} đã được thực thi. nếu muốn chạy lại vui lòng vào exits.txt để cập nhật thành false hoặc delete.`,
           );
         }
       }
@@ -1163,7 +1501,9 @@ class UpdateRoomSari {
         await this.appendToFile("thong_ke.txt", `${fileLine} \n`);
 
         if (cdtStats[cdt].error || cdtStats[cdt].empty) {
-          finalMessages.push(`Mã cdt: ${cdt} không có phòng nào hoặc bị lỗi link`);
+          finalMessages.push(
+            `Mã cdt: ${cdt} không có phòng nào hoặc bị lỗi link`,
+          );
         } else {
           let message = `Mã cdt: ${cdt} | Tổng dòng: ${cdtStats[cdt].totalDong}`;
           if (cdtStats[cdt].trong > 0 || cdtStats[cdt].taoMoi > 0) {
@@ -1178,10 +1518,12 @@ class UpdateRoomSari {
         for (let i = 0; i < finalMessages.length; i += BATCH_SIZE) {
           let chunk = finalMessages.slice(i, i + BATCH_SIZE);
           if (i + BATCH_SIZE >= finalMessages.length) {
-            let finalMessageText = chunk.join('\n') + `\nTổng Trống: ${totalTrong} | Tổng Tạo mới: ${totalTaoMoi} | ${this.getFormattedDate()}`;
+            let finalMessageText =
+              chunk.join("\n") +
+              `\nTổng Trống: ${totalTrong} | Tổng Tạo mới: ${totalTaoMoi} | ${this.getFormattedDate()}`;
             await sendTelegramMessage(finalMessageText);
           } else {
-            let finalMessageText = chunk.join('\n');
+            let finalMessageText = chunk.join("\n");
             await sendTelegramMessage(finalMessageText);
           }
           await this.sleep(1000); // Tránh rate limit telegram khi gửi nhiều
@@ -1196,7 +1538,7 @@ class UpdateRoomSari {
 
       await sendTelegramMessage("Hoàn thành");
     } catch (error) {
-      console.log('Lỗi ngoài cùng', error);
+      console.log("Lỗi ngoài cùng", error);
     }
   }
 
@@ -1207,33 +1549,34 @@ class UpdateRoomSari {
     item,
     huydev,
     idSheetUrl,
-    roomNumber
+    roomNumber,
   ) {
     const formattedDate = this.getFormattedDate();
     await this.unlockRoom(room.id);
 
     await this.appendToFile(
       "capnhattrong.txt",
-      `${huydev.link + idSheetUrl}|${item.id}|${item.code}|${row["ADDRESS"]
-      }|${room.id}|${roomNumber}|${formattedDate}|${huydev.web}\n`
+      `${huydev.link + idSheetUrl}|${item.id}|${item.code}|${
+        row["ADDRESS"]
+      }|${room.id}|${roomNumber}|${formattedDate}|${huydev.web}\n`,
     );
     console.log(`Phòng ${roomNumber} với ID ${room.id} đã được mở khóa.`);
-    let description = room?.description
-    let price = room?.price
+    let description = room?.description;
+    let price = room?.price;
     if (row["DESCRIPTIONS"]) {
-      description = row["DESCRIPTIONS"]
-      const extension = this.convertDescription2Extension(description)
-      console.log(extension)
+      description = row["DESCRIPTIONS"];
+      const extension = this.convertDescription2Extension(description);
+      console.log(extension);
       const res = await this.callApi({
-        "domain": `https://apiv1.sari.vn/v1`,
-        "path": `/tag-relations/room/${room.id}`,
-        "method": "PUT",
-        "data": extension
-      })
+        domain: `https://apiv1.sari.vn/v1`,
+        path: `/tag-relations/room/${room.id}`,
+        method: "PUT",
+        data: extension,
+      });
       if (res.status !== 200) {
         console.log("Cập nhật trống thất bại");
       } else {
-        console.log('room.id=>>>>', room.id)
+        console.log("room.id=>>>>", room.id);
         console.log("Cập nhật trống thành công");
       }
     }
@@ -1242,7 +1585,7 @@ class UpdateRoomSari {
     console.log(
       "Giá CŨ ĐÃ EDIT :",
       priceConvert + " Giá WEB SARI :",
-      room.price
+      room.price,
     );
 
     if (room.price !== priceConvert) {
@@ -1250,9 +1593,11 @@ class UpdateRoomSari {
 
       await this.appendToFile(
         "capnhatgia.txt",
-        `${huydev.link + idSheetUrl}|${item.code}|${row["ADDRESS"]
-        }|${room.id}|${roomNumber}|${room.price
-        }(CŨ)|${priceConvert}(MỚI)|${formattedDate}|${huydev.web}\n`
+        `${huydev.link + idSheetUrl}|${item.code}|${
+          row["ADDRESS"]
+        }|${room.id}|${roomNumber}|${
+          room.price
+        }(CŨ)|${priceConvert}(MỚI)|${formattedDate}|${huydev.web}\n`,
       );
     }
 
@@ -1261,9 +1606,8 @@ class UpdateRoomSari {
       price: price,
     });
     console.log(
-      `Phòng ${roomNumber} với ID ${room.id} và đã được cập nhật giá ${row["PRICE"]} và mô tả ${row["DESCRIPTIONS"]} thành công.`
+      `Phòng ${roomNumber} với ID ${room.id} và đã được cập nhật giá ${row["PRICE"]} và mô tả ${row["DESCRIPTIONS"]} thành công.`,
     );
-
   }
   // update price
   async updateAndLogPrice(
@@ -1273,13 +1617,13 @@ class UpdateRoomSari {
     huydev,
     idSheetUrl,
     item,
-    formattedDate
+    formattedDate,
   ) {
     const priceConvert = this.convertPrice(row["PRICE"]);
     console.log(
       "Giá CŨ ĐÃ EDIT :",
       priceConvert + " Giá WEB SARI :",
-      room.price
+      room.price,
     );
 
     if (room.price !== priceConvert) {
@@ -1287,12 +1631,14 @@ class UpdateRoomSari {
 
       await this.appendToFile(
         "capnhatgia.txt",
-        `${huydev.link + idSheetUrl}|${item.code}|${row["ADDRESS"]
-        }|${room.id}|${roomNumber}|${room.price
-        }(CŨ)|${priceConvert}(MỚI)|${formattedDate}|${huydev.web}\n`
+        `${huydev.link + idSheetUrl}|${item.code}|${
+          row["ADDRESS"]
+        }|${room.id}|${roomNumber}|${
+          room.price
+        }(CŨ)|${priceConvert}(MỚI)|${formattedDate}|${huydev.web}\n`,
       );
       console.log(
-        `Phòng ${roomNumber} với ID ${room.id} và đã được cập nhật giá ${row["PRICE"]}.`
+        `Phòng ${roomNumber} với ID ${room.id} và đã được cập nhật giá ${row["PRICE"]}.`,
       );
     }
   }
@@ -1304,13 +1650,14 @@ class UpdateRoomSari {
     huydev,
     idSheetUrl,
     item,
-    formattedDate
+    formattedDate,
   ) {
     if (!room.image_link) {
       await this.appendToFile(
         "facebook.txt",
-        `${huydev.link + idSheetUrl}|${item.code}|${row["ADDRESS"]
-        }|${roomNumber}|CHƯA CÓ LINK FB|${formattedDate}|${huydev.web}\n`
+        `${huydev.link + idSheetUrl}|${item.code}|${
+          row["ADDRESS"]
+        }|${roomNumber}|CHƯA CÓ LINK FB|${formattedDate}|${huydev.web}\n`,
       );
       console.log(`Phòng ${roomNumber} với ID ${room.id} chưa có link FB.`);
     }
@@ -1323,41 +1670,49 @@ class UpdateRoomSari {
     huydev,
     idSheetUrl,
     item,
-    formattedDate
+    formattedDate,
   ) {
     if (row["IMAGE_DRIVER"]) {
       await this.updateRoom(room.id, { origin_link: row["IMAGE_DRIVER"] });
-      await this.downloadAllFilesFromFolder(row["IMAGE_DRIVER"], room, 'downloads');
+      await this.downloadAllFilesFromFolder(
+        row["IMAGE_DRIVER"],
+        room,
+        "downloads",
+      );
 
       await this.appendToFile(
         "capnhatdriver.txt",
-        `${huydev.link + idSheetUrl}|${item.code}|${row["ADDRESS"]
-        }|${roomNumber}|${row["IMAGE_DRIVER"]}(MỚI)|${formattedDate}|${huydev.web
-        }\n`
+        `${huydev.link + idSheetUrl}|${item.code}|${
+          row["ADDRESS"]
+        }|${roomNumber}|${row["IMAGE_DRIVER"]}(MỚI)|${formattedDate}|${
+          huydev.web
+        }\n`,
       );
       console.log(
-        `Phòng ${roomNumber} với ID ${room.id} và đã được cập nhật hình từ driver link ${row["IMAGE_DRIVER"]}.`
+        `Phòng ${roomNumber} với ID ${room.id} và đã được cập nhật hình từ driver link ${row["IMAGE_DRIVER"]}.`,
       );
     } else {
       const formattedDate = this.getFormattedDate();
-      const entryContentIMAGE_DRIVERMismatch = `${huydev.link + idSheetUrl}|${row["BUILDING"]
-        }|${row["ADDRESS"]}|KHÔNG CÓ LINK DRIVER|${formattedDate}|${huydev.web}`;
+      const entryContentIMAGE_DRIVERMismatch = `${huydev.link + idSheetUrl}|${
+        row["BUILDING"]
+      }|${row["ADDRESS"]}|KHÔNG CÓ LINK DRIVER|${formattedDate}|${huydev.web}`;
 
       const driversMismatch = await this.checkIfEntryExists(
         "ggsheet.txt",
-        entryContentIMAGE_DRIVERMismatch
+        entryContentIMAGE_DRIVERMismatch,
       );
 
       if (!driversMismatch) {
         const formattedDate = this.getFormattedDate();
         await this.appendToFile(
           "ggsheet.txt",
-          `${huydev.link + idSheetUrl}|${row["BUILDING"]}|${row["ADDRESS"]
-          }|KHÔNG CÓ LINK DRIVER|${formattedDate}|${huydev.web}\n`
+          `${huydev.link + idSheetUrl}|${row["BUILDING"]}|${
+            row["ADDRESS"]
+          }|KHÔNG CÓ LINK DRIVER|${formattedDate}|${huydev.web}\n`,
         );
       } else {
         console.log(
-          `Đã lưu lỗi driver vào file không có driver ở google sheet.txt`
+          `Đã lưu lỗi driver vào file không có driver ở google sheet.txt`,
         );
       }
     }
@@ -1365,10 +1720,11 @@ class UpdateRoomSari {
 
   getFormattedDate() {
     const now = new Date();
-    return `${now.getDate()}/${now.getMonth() + 1
-      }/${now.getFullYear()}-${now.getHours()}:${String(
-        now.getMinutes()
-      ).padStart(2, "0")}:${String(now.getSeconds()).padStart(2, "0")}`;
+    return `${now.getDate()}/${
+      now.getMonth() + 1
+    }/${now.getFullYear()}-${now.getHours()}:${String(
+      now.getMinutes(),
+    ).padStart(2, "0")}:${String(now.getSeconds()).padStart(2, "0")}`;
   }
 
   async appendToFile(fileName, content) {
@@ -1383,7 +1739,7 @@ class UpdateRoomSari {
         toa: item.code,
         trong: 0,
         taoMoi: 0,
-        bot: huydev.web
+        bot: huydev.web,
       };
     }
     if (type === "trong") {
@@ -1398,6 +1754,9 @@ class UpdateRoomSari {
       const fileContent = await fs.readFile(fileName, "utf8");
       return fileContent.includes(entryContent);
     } catch (error) {
+      if (error.code === "ENOENT") {
+        return false;
+      }
       console.error(`Error reading file ${fileName}:`, error);
       return false;
     }
@@ -1409,34 +1768,37 @@ class UpdateRoomSari {
     }
     // Handle multiple delimiters: comma, semicolon, newline
     let data = room.split(/[,\n;]/);
-    let separators = ['\\(', 'sẵn', 'giá'];
-    let roomseparate = '+';
+    let separators = ["\\(", "sẵn", "giá"];
+    let roomseparate = "+";
     // Tạo biểu thức chính quy từ mảng các separators
-    const regex = new RegExp(separators.join('|'), 'gi');
-    const rooms = []
-    data.forEach(item => {
+    const regex = new RegExp(separators.join("|"), "gi");
+    const rooms = [];
+    data.forEach((item) => {
       let roomInfo = item.trim();
       if (!roomInfo) return;
 
       // Tách bỏ phần thông tin phụ sau dấu ( hoặc từ "giá" hoặc từ "sẵn"
       let roomPart = roomInfo.split(regex)[0].trim();
       if (!roomPart) return;
-      
+
       // Xử lý định dạng 701.1+2+3
-      let roomName = roomPart.split('.')[0];
-      if (roomPart.split('.').length > 1) {
-        roomPart.split('.')[1].split(roomseparate).forEach(suffix => {
-          rooms.push(`${roomName}.${suffix.trim()}`);
-        })
+      let roomName = roomPart.split(".")[0];
+      if (roomPart.split(".").length > 1) {
+        roomPart
+          .split(".")[1]
+          .split(roomseparate)
+          .forEach((suffix) => {
+            rooms.push(`${roomName}.${suffix.trim()}`);
+          });
       } else {
         rooms.push(roomName);
       }
-    })
-    return rooms
+    });
+    return rooms;
   }
 
   convertPrice(priceStr) {
-    if (typeof priceStr === 'number') {
+    if (typeof priceStr === "number") {
       return priceStr;
     }
     if (!priceStr) {
@@ -1444,6 +1806,14 @@ class UpdateRoomSari {
     }
 
     priceStr = priceStr.toLowerCase();
+    const compactPrice = priceStr.replace(/\s+/g, "");
+    if (
+      /^\d+n\d*k(?:\d*wc)?$/i.test(compactPrice) ||
+      /^\d+n\d*wc\d*k$/i.test(compactPrice) ||
+      /^\d*k\d*n(?:\d*wc)?$/i.test(compactPrice)
+    ) {
+      return 0;
+    }
 
     // Ưu tiên lấy phần sau chữ "giá" nếu có
     if (priceStr.includes("giá")) {
@@ -1453,6 +1823,10 @@ class UpdateRoomSari {
 
     // Thay thế dấu phẩy bằng dấu chấm để xử lý số thập phân
     priceStr = priceStr.replace(/,/g, ".");
+    const extractedPriceToken = this.extractPriceToken(priceStr);
+    if (extractedPriceToken) {
+      priceStr = extractedPriceToken.toLowerCase().replace(/,/g, ".");
+    }
 
     if (priceStr.includes("-") || priceStr.includes("–")) {
       return this.handlePriceRange(priceStr);
@@ -1465,18 +1839,21 @@ class UpdateRoomSari {
     // Pattern: [Số] [Đơn vị] [Số phụ]
     const unitPatterns = [
       { regex: /(\d+(\.\d+)?)\s*(tr)(?!ieu|iệu)(\d*)/g, unit: 1000000 },
-      { regex: /(\d+(\.\d+)?)\s*(m|t(?!r)|trieu|triệu|củ)(\d*)/g, unit: 1000000 },
-      { regex: /(\d+(\.\d+)?)\s*k/g, unit: 1000 }
+      {
+        regex: /(\d+(\.\d+)?)\s*(m|t(?!r)|trieu|triệu|củ)(\d*)/g,
+        unit: 1000000,
+      },
+      { regex: /(\d+(\.\d+)?)\s*k/g, unit: 1000 },
     ];
 
-    unitPatterns.forEach(pattern => {
+    unitPatterns.forEach((pattern) => {
       let match;
       while ((match = pattern.regex.exec(priceStr)) !== null) {
         unitFound = true;
         total += parseFloat(match[1]) * pattern.unit;
         if (match[4] && match[4].length > 0) {
           // Xử lý phần số sau đơn vị (ví dụ 3tr450 -> 3.450.000)
-          total += parseInt(match[4].padEnd(6, '0'));
+          total += parseInt(match[4].padEnd(6, "0"));
         }
       }
     });
@@ -1511,17 +1888,17 @@ class UpdateRoomSari {
     if (type === "chdv") {
       // XXX, pXXX, tX, tầng X, sàn X, phòng X, giường X, gác xép
       const chdvPatterns = [
-        /\b[pP]?\d{3}[a-zA-Z]?\b/g,      // XXX, pXXX, pXXXA
-        /\b[tT]\d+[a-zA-Z]?\b/g,         // tX, tXA
-        /\bCH\d*[a-zA-Z]?\b/gi,          // CH, CHXXX, CHXXXA
-        /tầng\s*[a-zA-Z0-9]+/gi,         // tầng 6A
-        /sàn\s*[a-zA-Z0-9]+/gi,          // sàn XA
-        /phòng\s*[a-zA-Z0-9]+/gi,        // phòng 6A
-        /giường\s*\d+/gi,                // giường X
-        /gác\s*xép/gi                    // gác xép
+        /\b[pP]?\d{3}[a-zA-Z]?\b/g, // XXX, pXXX, pXXXA
+        /\b[tT]\d+[a-zA-Z]?\b/g, // tX, tXA
+        /\bCH\d*[a-zA-Z]?\b/gi, // CH, CHXXX, CHXXXA
+        /tầng\s*[a-zA-Z0-9]+/gi, // tầng 6A
+        /sàn\s*[a-zA-Z0-9]+/gi, // sàn XA
+        /phòng\s*[a-zA-Z0-9]+/gi, // phòng 6A
+        /giường\s*\d+/gi, // giường X
+        /gác\s*xép/gi, // gác xép
       ];
 
-      chdvPatterns.forEach(pattern => {
+      chdvPatterns.forEach((pattern) => {
         const matches = text.match(pattern);
         if (matches) {
           result.push(...matches);
@@ -1532,9 +1909,9 @@ class UpdateRoomSari {
     // Xử lý dạng "P303.1.3.5" => ["303.1", "303.3", "303.5"]
     const pMatch = text.match(/P?(\d+)\.([\d.]+)/gi);
     if (pMatch) {
-      pMatch.forEach(p => {
+      pMatch.forEach((p) => {
         const [, base, rest] = p.match(/P?(\d+)\.([\d.]+)/i);
-        const subs = rest.split('.').map(sub => `${base}.${sub}`);
+        const subs = rest.split(".").map((sub) => `${base}.${sub}`);
         result.push(...subs);
       });
     }
@@ -1544,11 +1921,11 @@ class UpdateRoomSari {
     text = text.replace(floorRegex, (_, floors) => {
       const expanded = floors
         .split(/[\s,|+-]+/)
-        .map(f => f.trim())
-        .filter(f => f)
-        .map(f => `Tầng ${f}`);
+        .map((f) => f.trim())
+        .filter((f) => f)
+        .map((f) => `Tầng ${f}`);
       result.push(...expanded);
-      return '';
+      return "";
     });
 
     // Xử lý các số phòng còn lại: 201, 301.2, v.v.
@@ -1559,7 +1936,9 @@ class UpdateRoomSari {
     // if (result.length === 0) result.push(text)
 
     // Loại bỏ trùng và các chuỗi bị bao chứa bởi chuỗi khác
-    const uniqueRaw = [...new Set(result.map(r => r.toString().toLowerCase()))];
+    const uniqueRaw = [
+      ...new Set(result.map((r) => r.toString().toLowerCase())),
+    ];
     const unique = uniqueRaw.filter((str, index, arr) => {
       return !arr.some((otherStr, otherIndex) => {
         return index !== otherIndex && otherStr.includes(str);
@@ -1572,7 +1951,7 @@ class UpdateRoomSari {
   async searchRealnew(address) {
     try {
       const encodedCredentials = Buffer.from(
-        `${this.AUTH_USERNAME}:${this.AUTH_PASSWORD}`
+        `${this.AUTH_USERNAME}:${this.AUTH_PASSWORD}`,
       ).toString("base64");
       const headers = {
         Authorization: `Basic ${encodedCredentials}`,
@@ -1592,8 +1971,8 @@ class UpdateRoomSari {
         axios.post(
           this.URL_API_REALNEW_SEARCH + `?page=${this.PAGE}&size=${this.SIZE}`,
           searchData,
-          { headers: headers }
-        )
+          { headers: headers },
+        ),
       );
       const responseData = response.data;
       return responseData;
@@ -1603,11 +1982,10 @@ class UpdateRoomSari {
     }
   }
 
-
   async searchRealnewByInvestor(investor) {
     try {
       const encodedCredentials = Buffer.from(
-        `${this.AUTH_USERNAME}:${this.AUTH_PASSWORD}`
+        `${this.AUTH_USERNAME}:${this.AUTH_PASSWORD}`,
       ).toString("base64");
       const headers = {
         Authorization: `Basic ${encodedCredentials}`,
@@ -1627,8 +2005,8 @@ class UpdateRoomSari {
         axios.post(
           this.URL_API_REALNEW_SEARCH + `?page=${this.PAGE}&size=${this.SIZE}`,
           searchData,
-          { headers: headers }
-        )
+          { headers: headers },
+        ),
       );
       const responseData = response.data;
       return responseData;
@@ -1641,7 +2019,7 @@ class UpdateRoomSari {
   async searchRoom(id) {
     try {
       const encodedCredentials = Buffer.from(
-        `${this.AUTH_USERNAME}:${this.AUTH_PASSWORD}`
+        `${this.AUTH_USERNAME}:${this.AUTH_PASSWORD}`,
       ).toString("base64");
       const headers = {
         Authorization: `Basic ${encodedCredentials}`,
@@ -1656,8 +2034,8 @@ class UpdateRoomSari {
         axios.post(
           this.URL_API_ROOM_SEARCH + `?page=${this.PAGE}&size=${this.SIZE}`,
           searchData,
-          { headers: headers }
-        )
+          { headers: headers },
+        ),
       );
       const responseData = response.data;
       return responseData;
@@ -1670,7 +2048,7 @@ class UpdateRoomSari {
   async unlockRoom(id) {
     try {
       const encodedCredentials = Buffer.from(
-        `${this.AUTH_USERNAME}:${this.AUTH_PASSWORD}`
+        `${this.AUTH_USERNAME}:${this.AUTH_PASSWORD}`,
       ).toString("base64");
       const headers = {
         Authorization: `Basic ${encodedCredentials}`,
@@ -1681,8 +2059,8 @@ class UpdateRoomSari {
         axios.post(
           this.URL_API_UNLOCK_ROOM + `?id=${id}`,
           {},
-          { headers: headers }
-        )
+          { headers: headers },
+        ),
       );
       const responseData = response.data;
       console.log("Data unlock", responseData);
@@ -1693,10 +2071,10 @@ class UpdateRoomSari {
     }
   }
 
-  async callApi({ domain, path = '', method = 'GET', data = {} }) {
+  async callApi({ domain, path = "", method = "GET", data = {} }) {
     try {
       const encodedCredentials = Buffer.from(
-        `${this.AUTH_USERNAME}:${this.AUTH_PASSWORD}`
+        `${this.AUTH_USERNAME}:${this.AUTH_PASSWORD}`,
       ).toString("base64");
       const headers = {
         Authorization: `Basic ${encodedCredentials}`,
@@ -1712,22 +2090,22 @@ class UpdateRoomSari {
 
       return response;
     } catch (error) {
-      console.error('❌ Lỗi gọi API:', error.response?.data || error.message);
-      return error.response?.data || error.message
+      console.error("❌ Lỗi gọi API:", error.response?.data || error.message);
+      return error.response?.data || error.message;
     }
   }
 
   async updateRoomByRealnew(rooms) {
     try {
       const res = await this.callApi({
-        "domain": `https://api-legacy.sari.vn/v1`,
-        "path": `/rooms/lockRoomsToDates`,
-        "method": "POST",
-        "data": (rooms || []).map(room => ({
-          "roomId": room.id,
-          "endDate": "2099-12-30"
-        }))
-      })
+        domain: `https://api-legacy.sari.vn/v1`,
+        path: `/rooms/lockRoomsToDates`,
+        method: "POST",
+        data: (rooms || []).map((room) => ({
+          roomId: room.id,
+          endDate: "2099-12-30",
+        })),
+      });
       if (res.status !== 200) {
         console.log(`Cập nhật kín ${rooms.length} phòng thất bại`);
       } else {
@@ -1743,7 +2121,7 @@ class UpdateRoomSari {
   async updateRoom(id, data) {
     try {
       const encodedCredentials = Buffer.from(
-        `${this.AUTH_USERNAME}:${this.AUTH_PASSWORD}`
+        `${this.AUTH_USERNAME}:${this.AUTH_PASSWORD}`,
       ).toString("base64");
       const headers = {
         Authorization: `Basic ${encodedCredentials}`,
@@ -1753,7 +2131,7 @@ class UpdateRoomSari {
       const response = await this.retryRequest(() =>
         axios.patch(this.URL_API_UPDATE_ROOM + id, data, {
           headers: headers,
-        })
+        }),
       );
       const responseData = response.data;
       console.log(responseData);
@@ -1767,7 +2145,7 @@ class UpdateRoomSari {
   async createRealnew(data) {
     try {
       const encodedCredentials = Buffer.from(
-        `${this.AUTH_USERNAME}:${this.AUTH_PASSWORD}`
+        `${this.AUTH_USERNAME}:${this.AUTH_PASSWORD}`,
       ).toString("base64");
       const headers = {
         Authorization: `Basic ${encodedCredentials}`,
@@ -1775,23 +2153,23 @@ class UpdateRoomSari {
       };
 
       const response = await this.retryRequest(() =>
-        axios.post('https://api-legacy.sari.vn/v1/realnews', data, {
+        axios.post("https://api-legacy.sari.vn/v1/realnews", data, {
           headers: headers,
-        })
+        }),
       );
       const responseData = response?.data;
       console.log("Tạo thành công tòa mới::", response);
       return responseData;
     } catch (error) {
       console.error("Error updateRoom:", error);
-      return null
+      return null;
     }
   }
 
   async createRoom(data) {
     try {
       const encodedCredentials = Buffer.from(
-        `${this.AUTH_USERNAME}:${this.AUTH_PASSWORD}`
+        `${this.AUTH_USERNAME}:${this.AUTH_PASSWORD}`,
       ).toString("base64");
       const headers = {
         Authorization: `Basic ${encodedCredentials}`,
@@ -1799,9 +2177,9 @@ class UpdateRoomSari {
       };
 
       const response = await this.retryRequest(() =>
-        axios.post('https://api-legacy.sari.vn/v1/rooms', data, {
+        axios.post("https://api-legacy.sari.vn/v1/rooms", data, {
           headers: headers,
-        })
+        }),
       );
       const responseData = response.data;
       console.log("Tạo phòng mới thành công ::", responseData);
@@ -1815,19 +2193,19 @@ class UpdateRoomSari {
   stringToSlug(str) {
     return str
       .toLowerCase()
-      .replace(/đ/g, 'd')               // thay đ → d
+      .replace(/đ/g, "d") // thay đ → d
       .normalize("NFD")
-      .replace(/[\u0300-\u036f]/g, "")  // xóa dấu
-      .replace(/[^a-z0-9\s-]/g, "")     // xóa ký tự đặc biệt
-      .replace(/\s+/g, "-")             // thay khoảng trắng bằng dấu -
-      .replace(/-+/g, "-")              // gộp nhiều dấu -
-      .replace(/^-+|-+$/g, "");         // xóa - đầu và cuối
+      .replace(/[\u0300-\u036f]/g, "") // xóa dấu
+      .replace(/[^a-z0-9\s-]/g, "") // xóa ký tự đặc biệt
+      .replace(/\s+/g, "-") // thay khoảng trắng bằng dấu -
+      .replace(/-+/g, "-") // gộp nhiều dấu -
+      .replace(/^-+|-+$/g, ""); // xóa - đầu và cuối
   }
 
   async lockRoom(data) {
     try {
       const encodedCredentials = Buffer.from(
-        `${this.AUTH_USERNAME}:${this.AUTH_PASSWORD}`
+        `${this.AUTH_USERNAME}:${this.AUTH_PASSWORD}`,
       ).toString("base64");
       const headers = {
         Authorization: `Basic ${encodedCredentials}`,
@@ -1841,8 +2219,8 @@ class UpdateRoomSari {
           {},
           {
             headers: headers,
-          }
-        )
+          },
+        ),
       );
       const responseData = response.data;
       console.log(responseData);
@@ -1855,12 +2233,12 @@ class UpdateRoomSari {
 }
 
 function clearFile() {
-  fs.writeFile('exits.txt', '', (err) => {
+  fs.writeFile("exits.txt", "", (err) => {
     if (err) {
-      console.error('Error clearing file:', err);
+      console.error("Error clearing file:", err);
       return;
     }
-    console.log('Xóa file thành công.');
+    console.log("Xóa file thành công.");
   });
 }
 
