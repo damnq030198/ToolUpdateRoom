@@ -35,8 +35,9 @@ class UpdateRoomSari {
     this.URL_API_UPDATE_ROOM = "https://api-legacy.sari.vn/v1/rooms/";
     this.URL_API_LOCK_ROOM =
       "https://api-legacy.sari.vn/v1/rooms/lockRoomToDate?";
-    this.LIST_GGSHEET = LIST_GGSHEET.filter((item) => item.id === 39.1);
-    this.START_ID = 39.1;
+    // Keep the full sheet list; START_ID controls where the sequential run begins.
+    this.LIST_GGSHEET = LIST_GGSHEET;
+    this.START_ID = 39;
     this.API_KEY_GGSHEET = "4f74e1628d70cc3b23f7ad9d1d0a50802d01d1ea";
     this.BUCKETNAME = "sari";
     // Conflict resolution: prefer higher features (e.g., 2N > 1N)
