@@ -34,7 +34,7 @@ class UpdateRoomSari {
     this.URL_API_LOCK_ROOM =
       "https://api-legacy.sari.vn/v1/rooms/lockRoomToDate?";
     this.LIST_GGSHEET = LIST_GGSHEET;
-    this.START_ID = 62;
+    this.START_ID = 63;
     this.API_KEY_GGSHEET = "4f74e1628d70cc3b23f7ad9d1d0a50802d01d1ea";
     this.BUCKETNAME = 'sari';
     // Conflict resolution: prefer higher features (e.g., 2N > 1N)
@@ -849,7 +849,8 @@ class UpdateRoomSari {
                                 const room = searchRooms?.content.find(
                                   (room) =>
                                     room.name.trim().toLowerCase() ==
-                                    roomNumber.trim().toLowerCase()
+                                    roomNumber.trim().toLowerCase() &&
+                                    room.price ===  Number(row["PRICE"])
                                 );
 
                                 if (room && !matchedRoomIds.has(room.id)) {
@@ -1421,7 +1422,7 @@ class UpdateRoomSari {
       // Tách bỏ phần thông tin phụ sau dấu ( hoặc từ "giá" hoặc từ "sẵn"
       let roomPart = roomInfo.split(regex)[0].trim();
       if (!roomPart) return;
-      
+
       // Xử lý định dạng 701.1+2+3
       let roomName = roomPart.split('.')[0];
       if (roomPart.split('.').length > 1) {
